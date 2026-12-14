@@ -1,0 +1,2 @@
+# Satranc
+Tuna icin satranc
