@@ -301,6 +301,13 @@ body.land.narrow .tb-buttons .btn { padding: 6px 8px; }
 #lvStars { font-size: 1.6rem; letter-spacing: 2px; min-height: 1.6rem; }
 .lv-board { position: relative; }
 
+/* İki cihaz */
+#net { text-align: center; font-size: .95rem; cursor: pointer; background: rgba(255,255,255,.7); border-radius: 12px; padding: 6px 10px; }
+.code-big { font-size: 2.3rem; font-weight: 900; letter-spacing: 4px; text-align: center; background: #fff4d6; border-radius: 14px; padding: 12px; margin: 10px 0; font-variant-numeric: tabular-nums; -webkit-user-select: text; user-select: text; }
+.note { color: var(--muted); font-size: .9rem; }
+.note.err { color: #c62828; font-weight: 700; }
+.note:empty { display: none; }
+
 /* Konfeti katmanı */
 #confetti { position: fixed; inset: 0; pointer-events: none; z-index: 1000; }
 </style>
@@ -324,6 +331,7 @@ body.land.narrow .tb-buttons .btn { padding: 6px 8px; }
   </div>
   <div class="pbar" id="barBottom"></div>
   <aside id="side">
+    <div id="net" hidden></div>
     <div id="status"></div>
     <div id="msg" class="msg"></div>
     <div class="controls">
@@ -1494,6 +1502,136 @@ class BoardView {
 }
 
 // =====================================================================
+// K. İKİ CİHAZ — internet üzerinden oynama
+// ---------------------------------------------------------------------
+//  Hamleler ücretsiz ntfy.sh mesaj servisi üzerinden iletilir; hesap gerekmez.
+//  Gizlilik: 8 haneli oyun kodundan iki şey türetilir:
+//    (1) servisteki kanal adı (kodun SHA-256 özeti), (2) AES-GCM şifreleme anahtarı.
+//  Servis ne kodu ne de hamleleri görebilir; yalnızca şifreli metin taşır.
+//  Servis mesajları en fazla ~12 saat saklar.
+//  Her "state" mesajı oyunun TAMAMINI taşır (hamleler + isimler + kim hangi renk),
+//  bu yüzden bir mesaj kaçsa bile sonraki mesajla iki cihaz yeniden eşitlenir.
+// =====================================================================
+const RELAY = 'https://ntfy.sh';
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // karışan harfler (I, L, O, 0, 1) yok
+/** Bu cihazın kalıcı kimliği (renk sahipliğini tanımak için) */
+const deviceId = Store.get('satranc.cihaz', null) || (() => {
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+  Store.set('satranc.cihaz', id);
+  return id;
+})();
+
+const Online = {
+  code: null, topic: null, key: null, es: null, connected: false, lastId: null,
+  gen: 0,                       // her yeni bağlantıda artar; eski bağlantının geç gelen cevapları yok sayılır
+  chain: Promise.resolve(),     // gelen mesajları sırayla işlemek için
+
+  available() { return !!(window.crypto && crypto.subtle && window.EventSource && window.fetch); },
+  newCode() { return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => CODE_CHARS[b % CODE_CHARS.length]).join(''); },
+  clean(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); },
+  valid(c) { return c.length === 8 && [...c].every((ch) => CODE_CHARS.includes(ch)); },
+  pretty(c) { return c ? c.slice(0, 4) + '-' + c.slice(4) : ''; },
+
+  async start(code) {
+    this.stop();
+    const gen = this.gen;
+    this.code = code; this.lastId = null;
+    const enc = new TextEncoder();
+    const hash = async (txt) => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(txt)));
+    const t = await hash('satranc-kanal:' + code);
+    this.topic = 'satranc_' + Array.from(t.slice(0, 12), (b) => b.toString(16).padStart(2, '0')).join('');
+    this.key = await crypto.subtle.importKey('raw', await hash('satranc-anahtar:' + code), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    if (gen === this.gen) await this.sync(true);
+  },
+  stop() {
+    this.gen++;
+    clearTimeout(this.retryTimer);
+    if (this.es) this.es.close();
+    this.es = null; this.connected = false; this.code = null;
+  },
+  /** Serviste bekleyen mesajları tek seferde okur, sonra canlı dinlemeye geçer. */
+  async sync(silent = false) {
+    if (!this.code) return;
+    const gen = ++this.gen;
+    clearTimeout(this.retryTimer);
+    if (this.es) { this.es.close(); this.es = null; }
+    try {
+      const r = await fetch(`${RELAY}/${this.topic}/json?poll=1&since=${this.lastId || 'all'}`, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const lines = (await r.text()).split('\n').filter(Boolean);
+      for (const line of lines) {
+        const d = JSON.parse(line);
+        if (d.event !== 'message' || gen !== this.gen) continue;
+        this.lastId = d.id;
+        await this.receive(d.message, silent);
+      }
+    } catch (e) {
+      if (gen === this.gen) { this.setConnected(false); this.retry(); }
+      return;
+    }
+    if (gen !== this.gen) return;
+    this.backoff = 0;
+    this.setConnected(true);
+    Play.onOnlineSynced();
+    this.listen(gen);
+  },
+  listen(gen) {
+    const since = this.lastId || Math.floor(Date.now() / 1000) - 5;
+    const es = new EventSource(`${RELAY}/${this.topic}/sse?since=${since}`);
+    this.es = es;
+    es.onopen = () => this.setConnected(true);
+    es.onmessage = (e) => {
+      let d; try { d = JSON.parse(e.data); } catch (err) { return; }
+      if (d.event !== 'message' || d.id === this.lastId || gen !== this.gen) return;
+      this.lastId = d.id;
+      this.chain = this.chain.then(() => this.receive(d.message, false));
+    };
+    es.onerror = () => {
+      this.setConnected(false);
+      if (es.readyState === 2 && gen === this.gen) this.retry();   // 2 = CLOSED
+    };
+  },
+  /** Bağlantı koparsa yeniden dene; her denemede bekleme uzar (4 sn → en fazla 60 sn) ki servis yorulmasın */
+  retry() {
+    clearTimeout(this.retryTimer);
+    this.backoff = Math.min((this.backoff || 2000) * 2, 60000);
+    this.retryTimer = setTimeout(() => this.sync(false), this.backoff);
+  },
+  setConnected(v) { if (this.connected !== v) { this.connected = v; if (Play.game) Play.refresh(); } },
+  async receive(text, silent) {
+    const obj = await this.decrypt(text);
+    if (obj) Play.onRemote(obj, silent);
+  },
+  async send(obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, new TextEncoder().encode(JSON.stringify(obj))));
+    const all = new Uint8Array(12 + ct.length); all.set(iv); all.set(ct, 12);
+    let bin = ''; all.forEach((b) => { bin += String.fromCharCode(b); });
+    const body = btoa(bin);
+    // Servis yoğunsa (429) ya da bağlantı anlık koptuysa birkaç kez, giderek artan aralıklarla yeniden dene
+    const waits = [0, 1500, 3500, 7000, 12000];
+    let lastErr;
+    for (const w of waits) {
+      if (w) await new Promise((res) => setTimeout(res, w));
+      try {
+        const r = await fetch(`${RELAY}/${this.topic}`, { method: 'POST', body });
+        if (r.ok) return;
+        lastErr = new Error('HTTP ' + r.status);
+        if (r.status !== 429 && r.status < 500) break;   // kalıcı hata: tekrar deneme
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr;
+  },
+  async decrypt(text) {
+    try {
+      const all = Uint8Array.from(atob(String(text).trim()), (c) => c.charCodeAt(0));
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.slice(0, 12) }, this.key, all.slice(12));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (e) { return null; }   // başka bir oyunun ya da bozuk mesaj: yok say
+  },
+};
+
+// =====================================================================
 // H. PLAY — OYUN EKRANI
 // =====================================================================
 const LEVELS = { cokkolay: 'Çok Kolay', kolay: 'Kolay', orta: 'Orta', zor: 'Zor' };
@@ -1506,7 +1644,7 @@ const DRAW_REASON = {
 
 const Play = {
   game: null,
-  cfg: null,          // { mode:'pvp'|'ai', names:{w,b}, human:'w'|'b', level }
+  cfg: null,          // { mode:'pvp'|'ai'|'online', names:{w,b}, human, level, (online: code, ids:{w,b}, joinName) }
   sel: -1,            // seçili kare
   hintMarks: null,    // [from, to]
   aiToken: 0,         // bilgisayar hamlesini iptal etmek için
@@ -1527,6 +1665,11 @@ const Play = {
     $('#btnHint').onclick = () => this.showHint();
     $('#btnFlip').onclick = () => { this.flipped = !this.flipped; this.view.setFlipped(this.flipped); this.refresh(); this.save(); };
     $('#btnMoves').onclick = () => { Settings.moveList = !Settings.moveList; saveSettings(); this.refresh(); };
+    $('#net').onclick = () => { if (this.cfg.mode === 'online') this.showCode(); };
+    // Telefon uygulamadan çıkıp geri dönünce bağlantı kopmuş olabilir: yeniden eşitle
+    const resync = () => { if (this.cfg && this.cfg.mode === 'online' && Online.code) Online.sync(false); };
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) resync(); });
+    addEventListener('online', resync);
     setInterval(() => this.tick(), 200);
 
     if (!this.restore()) {
@@ -1542,13 +1685,137 @@ const Play = {
     this.cfg = cfg;
     this.game = new Chess.Game();
     this.sel = -1; this.hintMarks = null; this.timeout = null;
-    this.clock = Settings.clock ? { w: Settings.clock * 60000, b: Settings.clock * 60000 } : null;
-    this.flipped = cfg.mode === 'ai' ? cfg.human === 'b' : false;
+    const online = cfg.mode === 'online';
+    this.clock = Settings.clock && !online ? { w: Settings.clock * 60000, b: Settings.clock * 60000 } : null;
+    this.flipped = cfg.mode === 'ai' ? cfg.human === 'b' : online ? this.myColor() === 'b' : false;
     this.view.setFlipped(this.flipped);
-    this.setMsg(announce ? `Oyun başladı! İlk hamle ${this.nameOf('w')} oyuncusunda (Beyaz taşlar). Bol şans! 🍀` : '', 'good');
+    if (online) this.setMsg(this.myColor() ? 'Oyun kuruldu. Kodu rakibinle paylaş; o katılınca başlayabilirsiniz.' : 'Oyuna bağlanılıyor…', 'good');
+    else this.setMsg(announce ? `Oyun başladı! İlk hamle ${this.nameOf('w')} oyuncusunda (Beyaz taşlar). Bol şans! 🍀` : '', 'good');
     this.refresh();
     this.save();
+    this.connectOnline();
     this.maybeAI();
+  },
+
+  // ---------- İki cihaz ----------
+  myColor() {
+    const ids = (this.cfg && this.cfg.ids) || {};
+    return ids.w === deviceId ? 'w' : ids.b === deviceId ? 'b' : null;
+  },
+  connectOnline() {
+    if (this.cfg.mode !== 'online') { Online.stop(); return; }
+    this.hasRemoteState = false;
+    this.joinSent = false;
+    if (!Online.available()) { this.setMsg('İki cihaz modu bu tarayıcıda çalışmıyor. Uygulamayı https:// ile başlayan adresinden aç.', 'warn'); return; }
+    Online.start(this.cfg.code).catch(() => this.setMsg('Bağlantı kurulamadı.', 'warn'));
+  },
+  /** Tüm oyun durumunu diğer cihaza gönderir. revert: gönderilemezse son hamleyi geri al */
+  pushState(revert = false) {
+    if (this.cfg.mode !== 'online' || !Online.code) return;
+    const msg = { kind: 'state', by: deviceId, moves: this.game.history.map((h) => Chess.toUCI(h.move)), names: this.cfg.names, ids: this.cfg.ids };
+    Online.send(msg).catch(() => {
+      if (revert) {
+        this.game.undo(); this.save(); this.refresh();
+        this.setMsg('Hamlen gönderilemedi; internet bağlantını kontrol edip tekrar oyna.', 'warn');
+      } else this.setMsg('Bağlantı sorunu: Son durum gönderilemedi. İnternet bağlantını kontrol et.', 'warn');
+    });
+  },
+  /** Servisteki eski mesajlar okunduktan sonra çağrılır. */
+  onOnlineSynced() {
+    if (this.cfg.mode !== 'online' || this.hasRemoteState) return;
+    if (this.myColor()) this.pushState();     // kuran cihaz: ilk durumu yayınla (ya da süresi dolduysa yeniden)
+    else this.setMsg('Bu kodla açık bir oyun bulunamadı. Kodu kontrol et; oyunu kuran cihazda uygulama açık olsun. Beklemeye devam ediyorum…', 'warn');
+  },
+  /** Diğer cihazdan (ya da servisteki kayıttan) gelen mesaj */
+  onRemote(o, silent) {
+    if (!this.cfg || this.cfg.mode !== 'online') return;
+    const cfg = this.cfg;
+    if (o.kind === 'join') {
+      const me = this.myColor();
+      if (!me || o.id === deviceId) return;
+      const other = opp(me);
+      if (cfg.ids[other] && cfg.ids[other] !== o.id) return;      // yer dolu
+      const isNew = cfg.ids[other] !== o.id;
+      cfg.ids[other] = o.id;
+      cfg.names[other] = String(o.name || 'Rakip').slice(0, 16);
+      this.save(); this.refresh();
+      if (isNew && !silent) { this.setMsg(`${cfg.names[other]} oyuna katıldı! 🎉 ${COLOR_TR[this.game.turn]} başlıyor.`, 'good'); Sound.star(); }
+      this.pushState();
+      return;
+    }
+    if (o.kind !== 'state' || !Array.isArray(o.moves)) return;
+    if (!silent && o.by === deviceId) return;                       // kendi mesajımızın yankısı
+    this.hasRemoteState = true;
+    const wasMe = this.myColor();
+    cfg.ids = { w: (o.ids && o.ids.w) || null, b: (o.ids && o.ids.b) || null };
+    cfg.names = { w: String((o.names && o.names.w) || 'Beyaz').slice(0, 16), b: String((o.names && o.names.b) || 'Siyah').slice(0, 16) };
+    const me = this.myColor();
+    // Henüz katılmadıysak ve boş yer varsa katılma isteği gönder
+    if (!me && cfg.joinName && !this.joinSent && (!cfg.ids.w || !cfg.ids.b)) {
+      this.joinSent = true;
+      Online.send({ kind: 'join', id: deviceId, name: cfg.joinName }).catch(() => { this.joinSent = false; });
+    }
+    if (!me && cfg.ids.w && cfg.ids.b && cfg.joinName) {
+      this.setMsg('Bu oyunda iki oyuncu da var; sadece izleyebilirsin.', 'warn');
+      delete cfg.joinName;
+    }
+    const colorChanged = !!(me && me !== wasMe);
+    // Rövanş ya da yeni oyun geldiyse açık kalan "oyun bitti" penceresini kapat
+    if (!o.moves.length) document.querySelectorAll('.modal-bg.gameover').forEach((e) => e.remove());
+    if (colorChanged) {
+      this.flipped = me === 'b';
+      this.view.setFlipped(this.flipped);
+      if (!silent) this.setMsg(wasMe ? `Rövanş! Bu sefer ${COLOR_TR[me]} taşlarla oynuyorsun.` : `Oyuna katıldın! Sen ${COLOR_TR[me]} taşlarla oynuyorsun.`, 'good');
+      delete cfg.joinName;
+    }
+    // Hamleleri eşitle
+    const cur = this.game.history.map((h) => Chess.toUCI(h.move));
+    const next = o.moves.map(String);
+    if (cur.join() === next.join()) { this.save(); this.refresh(); return; }
+    if (!silent && next.length === cur.length + 1 && cur.every((u, i) => u === next[i])) {
+      const u = next[next.length - 1];
+      const m = this.game.moves(sqIndex(u.slice(0, 2))).find((x) => x.to === sqIndex(u.slice(2, 4)) && x.promo === (u[4] ? u[4].toUpperCase() : undefined));
+      if (m) { this.doMove(m, true, true); return; }
+    }
+    const g = new Chess.Game();
+    for (const u of next) if (!g.playUCI(u)) break;
+    this.game = g; this.sel = -1; this.hintMarks = null;
+    if (!silent && !colorChanged) {     // renk değiştiyse "Rövanş!" mesajı zaten yazıldı
+      if (!next.length) this.setMsg('Yeni oyun başladı!', 'good');
+      else if (next.length < cur.length) this.setMsg('Rakibin son hamlesini geri aldı. ↩️', 'info');
+    }
+    this.save(); this.refresh();
+    if (!silent) { const st = this.overStatus(); if (st.over) setTimeout(() => this.gameOver(st), 450); }
+  },
+  /** Aynı rakiple, renkler değişerek yeni oyun (aynı kod) */
+  rematch() {
+    const c = this.cfg;
+    c.ids = { w: c.ids.b, b: c.ids.w };
+    c.names = { w: c.names.b, b: c.names.w };
+    this.game = new Chess.Game();
+    this.sel = -1; this.hintMarks = null;
+    this.flipped = this.myColor() === 'b';
+    this.view.setFlipped(this.flipped);
+    this.setMsg(`Rövanş! Bu sefer ${COLOR_TR[this.myColor()]} taşlarla oynuyorsun.`, 'good');
+    this.save(); this.refresh();
+    this.pushState();
+  },
+  showCode() {
+    const c = Online.pretty(this.cfg.code);
+    const m = Modal.open(`<h2 class="center">🌐 Oyun kodu</h2>
+      <p class="center">Diğer cihazda <b>Yeni oyun → 🌐 İki cihaz → Koda katıl</b> bölümüne bu kodu yazın:</p>
+      <div class="code-big">${c}</div>
+      <div class="row"><button class="btn" data-a="copy">📋 Kopyala</button>${navigator.share ? '<button class="btn" data-a="share">📤 Paylaş</button>' : ''}</div>
+      <p class="note center">Rakibin katılınca haber vereceğiz. Kodu daha sonra yukarıdaki 🌐 satırına dokunarak yeniden görebilirsin.</p>
+      <div class="actions"><button class="btn primary" data-a="ok">Tamam</button></div>`, { onBackdrop: (close) => close() });
+    m.el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-a]'); if (!b) return;
+      if (b.dataset.a === 'copy') {
+        const done = () => { b.textContent = '✓ Kopyalandı'; };
+        if (navigator.clipboard) navigator.clipboard.writeText(c).then(done).catch(() => {}); 
+      } else if (b.dataset.a === 'share') navigator.share({ text: `Satranç oyun kodu: ${c}` }).catch(() => {});
+      else m.close();
+    });
   },
 
   async askNewGame() {
@@ -1559,13 +1826,28 @@ const Play = {
 
   /** Yeni oyun penceresi: mod, isimler, seviye, kim beyaz */
   setupDialog() {
-    const prev = Store.get(KEYS.setup, { mode: 'pvp', p1: '', p2: '', white: 'p1', level: 'kolay', aiName: '' });
-    const st = Object.assign({}, prev);
+    const prev = Store.get(KEYS.setup, {});
+    const st = Object.assign({ mode: 'pvp', p1: '', p2: '', white: 'p1', level: 'kolay', aiName: '', online: 'host', onName: '' }, prev);
     const m = Modal.open(`
       <h2>✨ Yeni oyun</h2>
       <div class="row">
         <button class="btn choice" data-mode="pvp">👨‍👦 İki kişi</button>
         <button class="btn choice" data-mode="ai">🤖 Bilgisayara karşı</button>
+        <button class="btn choice" data-mode="online">🌐 İki cihaz</button>
+      </div>
+      <div data-show="online">
+        <div class="row">
+          <button class="btn choice" data-online="host">🆕 Yeni oyun kur</button>
+          <button class="btn choice" data-online="join">🔑 Koda katıl</button>
+        </div>
+        <label class="field" for="nmO">Senin adın</label>
+        <input type="text" id="nmO" maxlength="16" placeholder="Adını yaz" autocomplete="off">
+        <div id="codeBox">
+          <label class="field" for="codeIn">Oyun kodu</label>
+          <input type="text" id="codeIn" maxlength="9" placeholder="ABCD-EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false" style="text-transform:uppercase;letter-spacing:3px">
+        </div>
+        <p class="note">İki cihaz da internete bağlı olmalı. Hamleler şifrelenerek iletilir.</p>
+        <p class="note err" id="onErr"></p>
       </div>
       <div data-show="pvp">
         <label class="field" for="nm1">1. oyuncunun adı</label>
@@ -1584,22 +1866,28 @@ const Play = {
           <button class="btn choice" data-level="zor">🦁 Zor</button>
         </div>
       </div>
+      <div id="whiteRow">
       <label class="field">Beyaz taşlarla kim oynasın? (Beyaz önce başlar)</label>
       <div class="row">
         <button class="btn choice" data-white="p1"></button>
         <button class="btn choice" data-white="p2"></button>
         <button class="btn choice" data-white="rnd">🎲 Rastgele</button>
       </div>
+      </div>
       <div class="actions"><button class="btn" data-a="cancel">Vazgeç</button><button class="btn primary big" data-a="go">Oyuna başla ▶</button></div>`);
     const el = m.el;
     $('#nm1', el).value = st.p1; $('#nm2', el).value = st.p2; $('#nmA', el).value = st.aiName || st.p1;
+    $('#nmO', el).value = st.onName || st.aiName || st.p1;
     const paint = () => {
       el.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === st.mode));
       el.querySelectorAll('[data-level]').forEach((b) => b.classList.toggle('on', b.dataset.level === st.level));
       el.querySelectorAll('[data-white]').forEach((b) => b.classList.toggle('on', b.dataset.white === st.white));
       el.querySelectorAll('[data-show]').forEach((d) => { d.hidden = d.dataset.show !== st.mode; });
-      const n1 = st.mode === 'ai' ? ($('#nmA', el).value.trim() || 'Ben') : ($('#nm1', el).value.trim() || '1. oyuncu');
-      const n2 = st.mode === 'ai' ? '🤖 Bilgisayar' : ($('#nm2', el).value.trim() || '2. oyuncu');
+      el.querySelectorAll('[data-online]').forEach((b) => b.classList.toggle('on', b.dataset.online === st.online));
+      $('#codeBox', el).hidden = st.online !== 'join';
+      $('#whiteRow', el).hidden = st.mode === 'online' && st.online === 'join';
+      const n1 = st.mode === 'ai' ? ($('#nmA', el).value.trim() || 'Ben') : st.mode === 'online' ? 'Ben' : ($('#nm1', el).value.trim() || '1. oyuncu');
+      const n2 = st.mode === 'ai' ? '🤖 Bilgisayar' : st.mode === 'online' ? 'Rakibim' : ($('#nm2', el).value.trim() || '2. oyuncu');
       $('[data-white="p1"]', el).textContent = '⚪ ' + n1;
       $('[data-white="p2"]', el).textContent = '⚪ ' + n2;
     };
@@ -1610,12 +1898,31 @@ const Play = {
       if (b.dataset.mode) st.mode = b.dataset.mode;
       if (b.dataset.level) st.level = b.dataset.level;
       if (b.dataset.white) st.white = b.dataset.white;
+      if (b.dataset.online) st.online = b.dataset.online;
       if (b.dataset.a === 'cancel') { m.close(); return; }
       if (b.dataset.a === 'go') {
         st.p1 = $('#nm1', el).value.trim(); st.p2 = $('#nm2', el).value.trim(); st.aiName = $('#nmA', el).value.trim();
+        st.onName = $('#nmO', el).value.trim();
         Store.set(KEYS.setup, st);
         const firstIsWhite = st.white === 'rnd' ? Math.random() < 0.5 : st.white === 'p1';
         let cfg;
+        if (st.mode === 'online') {
+          const err = (t) => { $('#onErr', el).textContent = t; };
+          if (!Online.available()) return err('Bu tarayıcıda iki cihaz modu çalışmıyor. Uygulamayı https:// ile başlayan adresinden aç.');
+          const me = st.onName || 'Ben';
+          if (st.online === 'join') {
+            const code = Online.clean($('#codeIn', el).value);
+            if (!Online.valid(code)) return err('Kod 8 harf ve rakamdan oluşur, örneğin ABCD-EFGH. Lütfen kontrol et.');
+            cfg = { mode: 'online', code, ids: { w: null, b: null }, names: { w: 'Beyaz', b: 'Siyah' }, joinName: me };
+          } else {
+            const c = firstIsWhite ? 'w' : 'b';
+            cfg = { mode: 'online', code: Online.newCode(), ids: { [c]: deviceId, [opp(c)]: null }, names: { [c]: me, [opp(c)]: 'Rakip bekleniyor' } };
+          }
+          m.close();
+          this.start(cfg);
+          if (st.online === 'host') this.showCode();
+          return;
+        }
         if (st.mode === 'ai') {
           const me = st.aiName || 'Sen';
           const human = firstIsWhite ? 'w' : 'b';
@@ -1653,13 +1960,17 @@ const Play = {
     this.view.setFlipped(this.flipped);
     this.setMsg(this.game.history.length ? 'Kaldığın yerden devam ediyorsun. 👋' : '', 'good');
     this.refresh();
+    this.connectOnline();
     this.maybeAI();
     return true;
   },
 
   // ---------- Durum yardımcıları ----------
   nameOf(c) { return this.cfg.names[c]; },
-  isHumanTurn() { return this.cfg.mode === 'pvp' || this.game.turn === this.cfg.human; },
+  isHumanTurn() {
+    if (this.cfg.mode === 'online') return this.game.turn === this.myColor();
+    return this.cfg.mode === 'pvp' || this.game.turn === this.cfg.human;
+  },
   overStatus() {
     if (this.timeout) return { over: true, result: this.timeout.result, reason: 'sure' };
     return this.game.status();
@@ -1677,6 +1988,13 @@ const Play = {
   onTap(sq) {
     const g = this.game, p = g.board[sq];
     if (this.overStatus().over) { this.setMsg('Oyun bitti. "Yeni oyun" ile tekrar başlayabilir ya da "Geri al" ile geri dönebilirsin.', 'info'); return; }
+    if (this.cfg.mode === 'online') {
+      const me = this.myColor();
+      if (!me) { this.setMsg(this.cfg.joinName ? 'Oyuna bağlanılıyor, biraz bekle…' : 'Bu oyunu sadece izliyorsun.', 'info'); return; }
+      if (!this.cfg.ids[opp(me)]) { this.setMsg('Rakibin henüz katılmadı. Oyun kodunu ona gönder: 🌐 satırına dokun.', 'info'); return; }
+      if (!Online.connected) { this.setMsg('İnternet bağlantısı yok; bağlantı gelince oynayabilirsin.', 'warn'); return; }
+      if (!this.isHumanTurn()) { this.setMsg(`Sıra ${this.nameOf(this.game.turn)} oyuncusunda; hamlesini bekliyoruz…`, 'info'); return; }
+    }
     if (this.thinking || !this.isHumanTurn()) { this.setMsg('Bilgisayar düşünüyor…', 'info'); return; }
     if (this.sel >= 0) {
       if (sq === this.sel) { this.select(-1); return; }
@@ -1718,8 +2036,9 @@ const Play = {
     this.doMove(move, !viaDrag);
   },
 
-  doMove(m, animate) {
+  doMove(m, animate, remote = false) {
     const entry = this.game.play(m);
+    if (this.cfg.mode === 'online' && !remote) this.pushState(true);
     this.sel = -1; this.hintMarks = null;
     const st = this.overStatus();
     if (this.cfg.mode === 'pvp' && Settings.autoFlip && !st.over) {
@@ -1771,6 +2090,15 @@ const Play = {
     if (!Settings.undo) return;
     const g = this.game;
     if (!g.history.length) { this.setMsg('Geri alınacak hamle yok.', 'info'); return; }
+    if (this.cfg.mode === 'online') {
+      // İki cihazda yalnızca kendi son hamleni (rakip henüz oynamadan) geri alabilirsin
+      if (g.turn === this.myColor() || !this.myColor()) { this.setMsg('Sadece kendi son hamleni, rakibin oynamadan önce geri alabilirsin.', 'info'); return; }
+      g.undo();
+      this.sel = -1; this.hintMarks = null;
+      this.setMsg('Hamle geri alındı. ↩️', 'info');
+      this.refresh(); this.save(); this.pushState();
+      return;
+    }
     this.aiToken++;                 // bekleyen bilgisayar hamlesini iptal et
     this.thinking = false;
     this.timeout = null;
@@ -1841,6 +2169,10 @@ const Play = {
         emoji = '🌟'; title = 'Harika oynadın, bir daha?';
         text = `${how} Bilgisayar bu sefer kazandı, ama her oyunda daha da iyi oluyorsun! İstersen "Geri al" ile birkaç hamle geri dönüp başka bir yol deneyebilirsin.`;
         Sound.soft();
+      } else if (cfg.mode === 'online' && this.myColor() && winner !== this.myColor()) {
+        emoji = '🌟'; title = 'Harika oynadın, bir daha?';
+        text = `${how} ${this.nameOf(winner)} bu sefer kazandı. Rövanşla hemen yeni bir oyun başlatabilirsin!`;
+        Sound.soft();
       } else {
         emoji = '🏆'; title = `Tebrikler ${this.nameOf(winner)}!`; party = true;
         text = cfg.mode === 'ai' ? `${how} Bilgisayarı yendin!` : `${how} ${this.nameOf(loser)}, sen de harika oynadın, bir daha?`;
@@ -1849,12 +2181,14 @@ const Play = {
     }
     if (party) { Confetti.burst(); setTimeout(() => Confetti.burst(120), 600); }
     const m = Modal.open(`<div class="big-emoji">${emoji}</div><h2 class="center">${esc(title)}</h2><p class="center">${esc(text)}</p>
-      <div class="actions" style="justify-content:center"><button class="btn" data-a="look">Tahtaya bak</button><button class="btn primary" data-a="new">✨ Yeni oyun</button></div>`,
+      <div class="actions" style="justify-content:center"><button class="btn" data-a="look">Tahtaya bak</button>${cfg.mode === 'online' && this.myColor() ? '<button class="btn teal" data-a="rematch">🔁 Rövanş</button>' : ''}<button class="btn primary" data-a="new">✨ Yeni oyun</button></div>`,
       { onBackdrop: (close) => close() });
+    m.el.parentElement.classList.add('gameover');
     m.el.addEventListener('click', (e) => {
       const b = e.target.closest('[data-a]'); if (!b) return;
       m.close();
       if (b.dataset.a === 'new') this.setupDialog();
+      if (b.dataset.a === 'rematch') this.rematch();
     });
   },
 
@@ -1883,13 +2217,19 @@ const Play = {
     if (st.over) {
       s = st.result === 'draw' ? '🤝 Berabere' : `🏆 ${this.nameOf(st.result)} kazandı` + (st.reason === 'mat' ? ' (şah mat)' : st.reason === 'sure' ? ' (süre)' : '');
     } else if (this.thinking) s = '🤖 Bilgisayar düşünüyor…';
+    else if (this.cfg.mode === 'online' && !this.myColor()) s = this.cfg.joinName ? '🔌 Oyuna bağlanılıyor…' : '👀 İzliyorsun';
+    else if (this.cfg.mode === 'online' && !this.cfg.ids[opp(this.myColor())]) s = '⏳ Rakip bekleniyor…';
+    else if (this.cfg.mode === 'online' && g.turn === this.myColor()) s = `Sıra sende ${g.turn === 'w' ? '⚪' : '⚫'}` + (st.check ? ' — Şah!' : '');
     else s = `Sıra: ${g.turn === 'w' ? '⚪' : '⚫'} ${this.nameOf(g.turn)}` + (st.check ? ' — Şah!' : '');
     $('#status').textContent = s;
+    const net = $('#net');
+    net.hidden = this.cfg.mode !== 'online';
+    if (!net.hidden) net.innerHTML = `🌐 Kod: <b>${Online.pretty(this.cfg.code)}</b> · ${Online.connected ? '🟢 Bağlı' : '🔴 Bağlantı yok, yeniden deneniyor…'}`;
 
     // Düğmeler
     $('#btnUndo').hidden = !Settings.undo;
     $('#btnHint').hidden = !Settings.hint;
-    $('#btnUndo').disabled = !g.history.length;
+    $('#btnUndo').disabled = !g.history.length || (this.cfg.mode === 'online' && g.turn === this.myColor());
     $('#btnHint').disabled = !this.canAct();
     $('#btnMoves').classList.toggle('on', Settings.moveList);
     $('#btnSound').textContent = Settings.sound ? '🔊' : '🔇';
